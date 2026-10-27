@@ -2126,10 +2126,10 @@ function logAiFailure(provider, model, status, errorMessage) {
 }
 
 async function getGeminiModels(geminiKey) {
-    return ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-flash-latest'];
+    return ['gemini-3.8-flash', 'gemini-2.5-flash'];
 }
 
-async function callGeminiDirect(contents, systemInstruction, generationConfig, tools, model = 'gemini-2.5-flash', geminiKey = null, requestId = '', parentSignal = null) {
+async function callGeminiDirect(contents, systemInstruction, generationConfig, tools, model = 'gemini-3.8-flash', geminiKey = null, requestId = '', parentSignal = null) {
     const key = geminiKey || getAppToken('nizhal_gemini_key');
     if (!key) return { success: false, status: 401, error: 'No Gemini API key set', category: 'auth_error' };
 
@@ -2460,23 +2460,30 @@ function initAiManagerBridge() {
         logger: logAiDiagnostic
     });
 
-    // 1. Google Gemini Adapter
+    // 1. Google Gemini Adapter (Primary: gemini-3.8-flash -> Secondary: gemini-2.5-flash)
     AiManager.registerAdapter('Gemini', async ({ apiKey, contents, systemInstructionText, generationConfig, tools, requestId, signal }) => {
-        const geminiModels = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-flash-latest'];
+        const geminiModels = ['gemini-3.8-flash', 'gemini-2.5-flash'];
         let lastRes = null;
         let retries = 0;
 
-        for (const model of geminiModels) {
+        for (let i = 0; i < geminiModels.length; i++) {
+            const model = geminiModels[i];
             if (signal && signal.aborted) break;
             const systemInstruction = systemInstructionText ? { parts: [{ text: systemInstructionText }] } : null;
             lastRes = await callGeminiDirect(contents, systemInstruction, generationConfig, tools, model, apiKey, requestId, signal);
             if (lastRes.success) return Object.assign({}, lastRes, { retries });
 
-            // Bounded 1 fast retry on active model if 503/429
-            if ((lastRes.status === 503 || lastRes.status === 429) && retries === 0 && (!signal || !signal.aborted)) {
+            // If 404 (model not available for this API account), immediately proceed to next eligible fallback without retrying
+            if (lastRes.status === 404) {
+                console.warn('[AI Gemini] Model ' + model + ' not available (HTTP 404). Proceeding to next eligible fallback...');
+                continue;
+            }
+
+            // Bounded 1 fast retry on primary model if 503/429
+            if (i === 0 && (lastRes.status === 503 || lastRes.status === 429) && retries === 0 && (!signal || !signal.aborted)) {
                 retries = 1;
                 const backoffMs = Math.floor(800 + Math.random() * 400);
-                console.warn('[AI Gemini] Model ' + model + ' returned ' + lastRes.status + ' Service Unavailable. Retrying (' + retries + '/2) after ' + backoffMs + 'ms...');
+                console.warn('[AI Gemini] Model ' + model + ' returned ' + lastRes.status + ' Service Unavailable. Retrying (' + retries + '/1) after ' + backoffMs + 'ms...');
                 await new Promise(r => setTimeout(r, backoffMs));
                 if (!signal || !signal.aborted) {
                     lastRes = await callGeminiDirect(contents, systemInstruction, generationConfig, tools, model, apiKey, requestId, signal);
@@ -2485,13 +2492,8 @@ function initAiManagerBridge() {
             }
 
             // Non-transient client errors: abort remaining models
+            // (Do not repeat failing requests on auth errors or malformed requests)
             if (lastRes.status === 401 || lastRes.status === 403 || lastRes.status === 400) {
-                break;
-            }
-
-            // On 503, if secondary provider is configured, fast-fail to let AiManager switch immediately
-            const hasSecondary = Boolean(getAppToken('nizhal_groq_key') || getAppToken('nizhal_cerebras_key') || getAppToken('nizhal_mistral_key'));
-            if (lastRes.status === 503 && hasSecondary) {
                 break;
             }
         }

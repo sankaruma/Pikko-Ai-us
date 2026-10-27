@@ -496,6 +496,8 @@
             userMsg = '⚠️ Rate limit reach aayiduchu (Quota exceeded / 429).\nAttempted: ' + attemptedSummary + '.\nKonjam neram kazhichu try pannunga.';
         } else if (lastErrorCategory === 'timeout') {
             userMsg = '⚠️ AI Request timed out.\nAttempted: ' + (attemptedSummary || 'AI Gateway') + '.\nInternet connection check panni thirumba try pannunga.';
+        } else if (lastStatus === 404) {
+            userMsg = '⚠️ AI Model not available (HTTP 404). Selected model is not accessible with this API account.\nAttempted: ' + (attemptedSummary || 'Gemini') + '.' + unconfiguredNote;
         } else if (lastErrorCategory === 'bad_request') {
             userMsg = '⚠️ Request format thavaraaga irukku (Bad Request).\nAttempted: ' + attemptedSummary + '.';
         } else {

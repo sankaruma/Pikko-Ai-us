@@ -43,7 +43,7 @@ async function getGeminiModels(timeoutMs = REQUEST_TIMEOUT_MS) {
         return geminiModelCache.models;
     }
 
-    const fallback = ['gemini-flash-latest'];
+    const fallback = ['gemini-3.8-flash', 'gemini-2.5-flash'];
     try {
         const response = await fetchWithTimeout('https://generativelanguage.googleapis.com/v1beta/models', {
             method: 'GET',
@@ -117,7 +117,7 @@ async function providerFetch(url, apiKey, body, timeoutMs = REQUEST_TIMEOUT_MS) 
 async function callGemini(input, deadline) {
     if (!process.env.GEMINI_API_KEY) throw Object.assign(new Error('missing_gemini_key'), { detail: 'missing_gemini_key: GEMINI_API_KEY is not set in Netlify environment variables' });
     let lastDetail = 'gemini_no_models_available';
-    const models = ['gemini-flash-latest'];
+    const models = ['gemini-3.8-flash', 'gemini-2.5-flash'];
     const contents = geminiContents(input.messages);
     for (const model of models) {
         if (Date.now() >= deadline) break;
