@@ -632,6 +632,17 @@ function buildGeminiContents(historyList, currentParts) {
     return contents;
 }
 
+function removeAllTypingIndicators() {
+    const list = document.getElementById('chatMessageList');
+    if (!list) return;
+    const typingEls = list.querySelectorAll('.typing-indicator');
+    typingEls.forEach(el => {
+        const msg = el.closest('.message');
+        if (msg) msg.remove();
+        else el.remove();
+    });
+}
+
 function sendChatMessage() {
     if (state.isAiGenerating) return;
     stopVoicePlayback();
@@ -639,6 +650,14 @@ function sendChatMessage() {
     const text = input ? input.value.trim() : '';
 
     if (!text && !state.attachedMedia) return;
+
+    // Immediately guard loading state to eliminate double-send race conditions
+    state.isAiGenerating = true;
+    const sendButton = document.querySelector('.btn-send');
+    if (sendButton) {
+        sendButton.disabled = true;
+        sendButton.classList.remove('send-btn-active');
+    }
 
     const chatList = document.getElementById('chatMessageList');
     const timeNow = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -670,8 +689,6 @@ function sendChatMessage() {
 
     if (input) {
         input.value = '';
-        const sendButton = document.querySelector('.btn-send');
-        if (sendButton) sendButton.classList.remove('send-btn-active');
     }
     const currentMedia = state.attachedMedia;
     removeMediaAttachment();
@@ -679,7 +696,7 @@ function sendChatMessage() {
 
     setTimeout(() => {
         generateAiResponse(text, currentMedia);
-    }, 650);
+    }, 250);
 }
 
 function restoreChatInput(text) {
@@ -687,13 +704,14 @@ function restoreChatInput(text) {
     if (input && text) {
         input.value = text;
         handleTypingLanguageDetection();
+        const sendBtn = document.querySelector('.btn-send');
+        if (sendBtn) sendBtn.classList.add('send-btn-active');
     }
 }
 
 function showChatFailure(typingId, message) {
+    removeAllTypingIndicators();
     const chatList = document.getElementById('chatMessageList');
-    const typingEl = typingId ? document.getElementById(typingId) : null;
-    if (typingEl) typingEl.remove();
     if (!chatList) return;
     chatList.insertAdjacentHTML('beforeend', `
         <div class="message msg-ai">
@@ -716,8 +734,14 @@ function showAppTokenRequired() {
 
 async function generateAiResponse(query, media) {
     state.isAiGenerating = true;
+    const overallController = new AbortController();
+    const overallTimeoutId = setTimeout(() => {
+        console.warn('[Home Chat] Overall AI request timeout (28s) reached. Aborting...');
+        overallController.abort();
+    }, 28000);
+
     try {
-        await generateAiResponseInternal(query, media);
+        await generateAiResponseInternal(query, media, overallController.signal);
     } catch (error) {
         console.warn('[Home Chat] Unexpected failure:', redactError(error));
         const currentHist = state.chatHistory[state.chatMode];
@@ -725,18 +749,20 @@ async function generateAiResponse(query, media) {
             currentHist.pop();
         }
         restoreChatInput(query);
-        const typingEl = document.querySelector('#chatMessageList .typing-indicator')?.closest('.message');
-        if (typingEl) typingEl.remove();
+        removeAllTypingIndicators();
         showFriendlyToast('Ippo mudiyala, konjam kazhichi try pannunga');
         showChatFailure(null, 'Ippo mudiyala, konjam kazhichi try pannunga');
     } finally {
+        clearTimeout(overallTimeoutId);
         state.isAiGenerating = false;
+        // Always remove all typing indicators in finally block
+        removeAllTypingIndicators();
         const sendBtn = document.querySelector('.btn-send');
         if (sendBtn) sendBtn.disabled = false;
     }
 }
 
-async function generateAiResponseInternal(query, media) {
+async function generateAiResponseInternal(query, media, parentSignal = null) {
     const chatList = document.getElementById('chatMessageList');
     const timeNow = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const lang = state.activeLanguage;
@@ -841,7 +867,7 @@ YOUR PRIMARY JOB IS TO TRIGGER AND EXPAND THE USER'S CREATIVITY FIRST.
 
     let res;
     try {
-        res = await callGeminiApi(requestBody);
+        res = await callGeminiApi(requestBody, parentSignal);
     } catch (error) {
         voiceRequestPending = false;
         console.warn('[Home Chat] Gemini request exception:', redactError(error));
@@ -2103,7 +2129,7 @@ async function getGeminiModels(geminiKey) {
     return ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-flash-latest'];
 }
 
-async function callGeminiDirect(contents, systemInstruction, generationConfig, tools, model = 'gemini-2.5-flash', geminiKey = null, requestId = '') {
+async function callGeminiDirect(contents, systemInstruction, generationConfig, tools, model = 'gemini-2.5-flash', geminiKey = null, requestId = '', parentSignal = null) {
     const key = geminiKey || getAppToken('nizhal_gemini_key');
     if (!key) return { success: false, status: 401, error: 'No Gemini API key set', category: 'auth_error' };
 
@@ -2111,9 +2137,18 @@ async function callGeminiDirect(contents, systemInstruction, generationConfig, t
     if (tools) payload.tools = tools;
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 25000);
+    const timeoutId = setTimeout(() => controller.abort(), 12000); // Bounded 12s per call
     const cleanModel = String(model).replace(/^models\//, '');
     const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + cleanModel + ':generateContent';
+
+    let abortHandler = null;
+    if (parentSignal) {
+        if (parentSignal.aborted) controller.abort();
+        else {
+            abortHandler = () => controller.abort();
+            parentSignal.addEventListener('abort', abortHandler, { once: true });
+        }
+    }
 
     const payloadJson = JSON.stringify(payload);
     const payloadBytes = payloadJson.length;
@@ -2177,8 +2212,8 @@ async function callGeminiDirect(contents, systemInstruction, generationConfig, t
             model: cleanModel
         };
     } catch (err) {
-        const isTimeout = err.name === 'AbortError';
-        const errMsg = isTimeout ? 'Request timed out (25s)' : (err.message || String(err));
+        const isTimeout = err.name === 'AbortError' || (parentSignal && parentSignal.aborted);
+        const errMsg = isTimeout ? 'Request timed out (12s)' : (err.message || String(err));
         return {
             success: false,
             status: isTimeout ? 408 : 0,
@@ -2189,18 +2224,25 @@ async function callGeminiDirect(contents, systemInstruction, generationConfig, t
         };
     } finally {
         clearTimeout(timeoutId);
+        if (parentSignal && abortHandler) {
+            parentSignal.removeEventListener('abort', abortHandler);
+        }
     }
 }
 
 const GROQ_MODELS = ['openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'llama-3.3-70b-versatile', 'llama-3.1-8b-instant'];
 
-async function callGroqDirect(messages, temperature = 0.7, max_tokens = 2048, modelIndex = 0, requestId = '') {
+async function callGroqDirect(messages, temperature = 0.7, max_tokens = 2048, modelIndex = 0, requestId = '', parentSignal = null) {
     const groqKey = getAppToken('nizhal_groq_key');
     if (!groqKey) return { success: false, status: 401, error: 'No Groq API key set', category: 'auth_error' };
 
     const model = GROQ_MODELS[modelIndex] || GROQ_MODELS[0];
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 20000);
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
+    if (parentSignal) {
+        if (parentSignal.aborted) controller.abort();
+        else parentSignal.addEventListener('abort', () => controller.abort(), { once: true });
+    }
 
     const payloadJson = JSON.stringify({
         model: model,
@@ -2259,13 +2301,17 @@ async function callGroqDirect(messages, temperature = 0.7, max_tokens = 2048, mo
     }
 }
 
-async function callCerebrasDirect(messages, temperature = 0.7, max_tokens = 1024, requestId = '') {
+async function callCerebrasDirect(messages, temperature = 0.7, max_tokens = 1024, requestId = '', parentSignal = null) {
     const cerebrasKey = getAppToken('nizhal_cerebras_key');
     if (!cerebrasKey) return { success: false, status: 401, error: 'No Cerebras API key set', category: 'auth_error' };
 
     const model = 'llama3.1-8b';
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 20000);
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
+    if (parentSignal) {
+        if (parentSignal.aborted) controller.abort();
+        else parentSignal.addEventListener('abort', () => controller.abort(), { once: true });
+    }
 
     const payloadJson = JSON.stringify({
         model: model,
@@ -2318,13 +2364,17 @@ async function callCerebrasDirect(messages, temperature = 0.7, max_tokens = 1024
     }
 }
 
-async function callMistralDirect(messages, temperature = 0.7, max_tokens = 1024, requestId = '') {
+async function callMistralDirect(messages, temperature = 0.7, max_tokens = 1024, requestId = '', parentSignal = null) {
     const mistralKey = getAppToken('nizhal_mistral_key');
     if (!mistralKey) return { success: false, status: 401, error: 'No Mistral API key set', category: 'auth_error' };
 
     const model = 'mistral-small-latest';
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 20000);
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
+    if (parentSignal) {
+        if (parentSignal.aborted) controller.abort();
+        else parentSignal.addEventListener('abort', () => controller.abort(), { once: true });
+    }
 
     const payloadJson = JSON.stringify({
         model: model,
@@ -2381,7 +2431,7 @@ async function callMistralDirect(messages, temperature = 0.7, max_tokens = 1024,
 // Orchestrator Fallback Engine (Gemini -> Groq -> Cerebras -> Mistral)
 // --------------------------------------------------------------------------
 
-async function callGeminiApi(requestBody) {
+async function callGeminiApi(requestBody, parentSignal = null) {
     const requestId = 'req-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
     const geminiKey = getAppToken('nizhal_gemini_key');
     const groqKey = getAppToken('nizhal_groq_key');
@@ -2422,32 +2472,37 @@ async function callGeminiApi(requestBody) {
     const attemptedProviders = [];
     const maxRetries = 2; // At most twice for transient 503 errors
 
-    // Provider 1: Gemini (Fallback array: 2.5-flash -> 2.5-flash-lite -> 2.0-flash -> gemini-flash-latest)
+    // Provider 1: Gemini (Bounded fallback chain: 2.5-flash -> 2.0-flash -> gemini-flash-latest)
     if (geminiKey) {
-        const geminiModels = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-flash-latest'];
+        const geminiModels = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-flash-latest'];
+        let gemini503Retries = 0;
+
         for (const model of geminiModels) {
-            let res = null;
-            let retryCount = 0;
+            if (parentSignal && parentSignal.aborted) break;
 
-            for (let attempt = 0; attempt <= maxRetries; attempt++) {
-                res = await callGeminiDirect(contents, systemInstruction, generationConfig, tools, model, geminiKey, requestId);
+            let res = await callGeminiDirect(contents, systemInstruction, generationConfig, tools, model, geminiKey, requestId, parentSignal);
 
-                if (res.success) {
-                    console.log('[AI] answered by:', 'Gemini', model, '(' + requestId + ')');
-                    return res;
-                }
+            if (res.success) {
+                console.log('[AI] answered by:', 'Gemini', model, '(' + requestId + ')');
+                return res;
+            }
 
-                // Check if transient error (HTTP 503 or 429)
-                const isTransient = res.status === 503 || res.status === 429;
-                if (!isTransient || attempt === maxRetries) {
-                    break;
-                }
-
-                retryCount = attempt + 1;
-                // Exponential backoff with jitter: 1000ms * 2^attempt + [0..500ms]
-                const backoffMs = Math.floor(1000 * Math.pow(2, attempt) + Math.random() * 500);
-                console.warn('[AI] Gemini ' + model + ' returned HTTP ' + res.status + ' (' + res.category + '). Retrying (' + retryCount + '/' + maxRetries + ') in ' + backoffMs + 'ms with backoff & jitter...');
+            let retried = 0;
+            // Bounded 503/429 retry: at most 1 fast retry (~800ms) on active model
+            if ((res.status === 503 || res.status === 429) && gemini503Retries === 0 && (!parentSignal || !parentSignal.aborted)) {
+                gemini503Retries++;
+                retried = 1;
+                const backoffMs = Math.floor(800 + Math.random() * 400);
+                console.warn('[AI] Gemini ' + model + ' returned HTTP ' + res.status + '. Fast retry (1/1) in ' + backoffMs + 'ms with jitter...');
                 await new Promise(r => setTimeout(r, backoffMs));
+
+                if (!parentSignal || !parentSignal.aborted) {
+                    res = await callGeminiDirect(contents, systemInstruction, generationConfig, tools, model, geminiKey, requestId, parentSignal);
+                    if (res.success) {
+                        console.log('[AI] answered by:', 'Gemini', model, '(' + requestId + ')');
+                        return res;
+                    }
+                }
             }
 
             lastErrorCategory = res.category || categorizeAiStatus(res.status);
@@ -2456,7 +2511,7 @@ async function callGeminiApi(requestBody) {
                 model,
                 status: res.status,
                 category: lastErrorCategory,
-                retries: retryCount
+                retries: retried
             });
 
             logAiDiagnostic({
@@ -2471,6 +2526,14 @@ async function callGeminiApi(requestBody) {
 
             // Do not retry remaining models on authentication error (401/403) or malformed payload (400)
             if (res.status === 401 || res.status === 403 || res.status === 400) {
+                break;
+            }
+
+            // If 503 occurs and user has configured a secondary provider (Groq/Cerebras/Mistral),
+            // move immediately to the next configured provider instead of waiting through more Gemini models
+            const hasSecondary = Boolean((groqKey && groqKey.trim()) || (cerebrasKey && cerebrasKey.trim()) || (mistralKey && mistralKey.trim()));
+            if (res.status === 503 && hasSecondary) {
+                console.warn('[AI Fallback Chain] Gemini 503. Fast-failing to configured secondary provider.');
                 break;
             }
         }
@@ -2505,26 +2568,21 @@ async function callGeminiApi(requestBody) {
     const temp = generationConfig?.temperature || 0.7;
 
     // Provider 2: Groq (only attempt if key is configured!)
-    if (groqKey && groqKey.trim() !== '') {
-        let groqRes = null;
-        let groqRetryCount = 0;
+    if (groqKey && groqKey.trim() !== '' && (!parentSignal || !parentSignal.aborted)) {
+        let groqRes = await callGroqDirect(messages, temp, 2048, 0, requestId, parentSignal);
+        let retried = 0;
 
-        for (let attempt = 0; attempt <= maxRetries; attempt++) {
-            groqRes = await callGroqDirect(messages, temp, 2048, 0, requestId);
-            if (groqRes.success) {
-                console.log('[AI] answered by:', 'Groq', groqRes.model, '(' + requestId + ')');
-                return groqRes;
+        if (!groqRes.success && (groqRes.status === 503 || groqRes.status === 429) && (!parentSignal || !parentSignal.aborted)) {
+            retried = 1;
+            await new Promise(r => setTimeout(r, 800));
+            if (!parentSignal || !parentSignal.aborted) {
+                groqRes = await callGroqDirect(messages, temp, 2048, 0, requestId, parentSignal);
             }
+        }
 
-            const isTransient = groqRes.status === 503 || groqRes.status === 429;
-            if (!isTransient || attempt === maxRetries) {
-                break;
-            }
-
-            groqRetryCount = attempt + 1;
-            const backoffMs = Math.floor(1000 * Math.pow(2, attempt) + Math.random() * 500);
-            console.warn('[AI] Groq returned HTTP ' + groqRes.status + '. Retrying (' + groqRetryCount + '/' + maxRetries + ') in ' + backoffMs + 'ms...');
-            await new Promise(r => setTimeout(r, backoffMs));
+        if (groqRes.success) {
+            console.log('[AI] answered by:', 'Groq', groqRes.model, '(' + requestId + ')');
+            return groqRes;
         }
 
         lastErrorCategory = groqRes.category || categorizeAiStatus(groqRes.status);
@@ -2533,7 +2591,7 @@ async function callGeminiApi(requestBody) {
             model: groqRes.model || 'groq',
             status: groqRes.status,
             category: lastErrorCategory,
-            retries: groqRetryCount
+            retries: retried
         });
         logAiDiagnostic({
             requestId,
@@ -2547,27 +2605,22 @@ async function callGeminiApi(requestBody) {
     }
 
     // Provider 3: Cerebras (only attempt if key is configured!)
-    if (cerebrasKey && cerebrasKey.trim() !== '') {
+    if (cerebrasKey && cerebrasKey.trim() !== '' && (!parentSignal || !parentSignal.aborted)) {
         const cerebrasModel = 'llama3.1-8b';
-        let cerebrasRes = null;
-        let cerebrasRetryCount = 0;
+        let cerebrasRes = await callCerebrasDirect(messages, temp, 1024, requestId, parentSignal);
+        let retried = 0;
 
-        for (let attempt = 0; attempt <= maxRetries; attempt++) {
-            cerebrasRes = await callCerebrasDirect(messages, temp, 1024, requestId);
-            if (cerebrasRes.success) {
-                console.log('[AI] answered by:', 'Cerebras', cerebrasModel, '(' + requestId + ')');
-                return cerebrasRes;
+        if (!cerebrasRes.success && (cerebrasRes.status === 503 || cerebrasRes.status === 429) && (!parentSignal || !parentSignal.aborted)) {
+            retried = 1;
+            await new Promise(r => setTimeout(r, 800));
+            if (!parentSignal || !parentSignal.aborted) {
+                cerebrasRes = await callCerebrasDirect(messages, temp, 1024, requestId, parentSignal);
             }
+        }
 
-            const isTransient = cerebrasRes.status === 503 || cerebrasRes.status === 429;
-            if (!isTransient || attempt === maxRetries) {
-                break;
-            }
-
-            cerebrasRetryCount = attempt + 1;
-            const backoffMs = Math.floor(1000 * Math.pow(2, attempt) + Math.random() * 500);
-            console.warn('[AI] Cerebras returned HTTP ' + cerebrasRes.status + '. Retrying (' + cerebrasRetryCount + '/' + maxRetries + ') in ' + backoffMs + 'ms...');
-            await new Promise(r => setTimeout(r, backoffMs));
+        if (cerebrasRes.success) {
+            console.log('[AI] answered by:', 'Cerebras', cerebrasModel, '(' + requestId + ')');
+            return cerebrasRes;
         }
 
         lastErrorCategory = cerebrasRes.category || categorizeAiStatus(cerebrasRes.status);
@@ -2576,7 +2629,7 @@ async function callGeminiApi(requestBody) {
             model: cerebrasModel,
             status: cerebrasRes.status,
             category: lastErrorCategory,
-            retries: cerebrasRetryCount
+            retries: retried
         });
         logAiDiagnostic({
             requestId,
@@ -2590,27 +2643,22 @@ async function callGeminiApi(requestBody) {
     }
 
     // Provider 4: Mistral (only attempt if key is configured!)
-    if (mistralKey && mistralKey.trim() !== '') {
+    if (mistralKey && mistralKey.trim() !== '' && (!parentSignal || !parentSignal.aborted)) {
         const mistralModel = 'mistral-small-latest';
-        let mistralRes = null;
-        let mistralRetryCount = 0;
+        let mistralRes = await callMistralDirect(messages, temp, 1024, requestId, parentSignal);
+        let retried = 0;
 
-        for (let attempt = 0; attempt <= maxRetries; attempt++) {
-            mistralRes = await callMistralDirect(messages, temp, 1024, requestId);
-            if (mistralRes.success) {
-                console.log('[AI] answered by:', 'Mistral', mistralModel, '(' + requestId + ')');
-                return mistralRes;
+        if (!mistralRes.success && (mistralRes.status === 503 || mistralRes.status === 429) && (!parentSignal || !parentSignal.aborted)) {
+            retried = 1;
+            await new Promise(r => setTimeout(r, 800));
+            if (!parentSignal || !parentSignal.aborted) {
+                mistralRes = await callMistralDirect(messages, temp, 1024, requestId, parentSignal);
             }
+        }
 
-            const isTransient = mistralRes.status === 503 || mistralRes.status === 429;
-            if (!isTransient || attempt === maxRetries) {
-                break;
-            }
-
-            mistralRetryCount = attempt + 1;
-            const backoffMs = Math.floor(1000 * Math.pow(2, attempt) + Math.random() * 500);
-            console.warn('[AI] Mistral returned HTTP ' + mistralRes.status + '. Retrying (' + mistralRetryCount + '/' + maxRetries + ') in ' + backoffMs + 'ms...');
-            await new Promise(r => setTimeout(r, backoffMs));
+        if (mistralRes.success) {
+            console.log('[AI] answered by:', 'Mistral', mistralModel, '(' + requestId + ')');
+            return mistralRes;
         }
 
         lastErrorCategory = mistralRes.category || categorizeAiStatus(mistralRes.status);
@@ -2619,7 +2667,7 @@ async function callGeminiApi(requestBody) {
             model: mistralModel,
             status: mistralRes.status,
             category: lastErrorCategory,
-            retries: mistralRetryCount
+            retries: retried
         });
         logAiDiagnostic({
             requestId,
@@ -2630,6 +2678,10 @@ async function callGeminiApi(requestBody) {
             payloadSize: mistralRes.payloadSize,
             error: mistralRes.error
         });
+    }
+
+    if (parentSignal && parentSignal.aborted) {
+        lastErrorCategory = 'timeout';
     }
 
     // Report which providers were attempted and their HTTP status/error category without revealing keys
